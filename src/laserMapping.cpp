@@ -205,6 +205,14 @@ bool reject_update_enabled = true;
 double max_mean_residual = 0.2, max_update_translation = 0.3, max_update_rotation_deg = 10.0;
 double max_alignment_age = 10.0;
 
+// 兜底漂移检测：加载先验地图时量一次 xyz 包围盒（map 系），估计位姿掉出
+// bbox±margin 即视为漂移，复用 lose_tracking() 走 LOST -> 重新定位流程。
+Eigen::Vector3d prior_map_bbox_min_ = Eigen::Vector3d::Zero();
+Eigen::Vector3d prior_map_bbox_max_ = Eigen::Vector3d::Zero();
+bool prior_map_bbox_valid_ = false;
+bool drift_bbox_enabled_ = true;
+double drift_bbox_margin_ = 10.0;
+
 // ---- 定位置信度 [0,1]（std_msgs/Float64 /localization_confidence）----
 // 由本帧 scan-to-map 匹配的现成指标加权合成，复用上面的质量门限做归一化分母
 // （1 表示「离门限越远越好」），再乘状态系数并做非对称 EMA：变差快速下降、
@@ -1277,6 +1285,9 @@ void initialize() {
     failures_before_lost = localization.get("failures_before_lost", 5).greater_than(0);
     good_frames_to_lock = localization.get("good_frames_to_lock", 3).greater_than(0);
     max_alignment_age = localization.get("max_alignment_age", 10.0).greater_than(0.0);
+    drift_bbox_enabled_ = localization.get("drift_bbox_enabled", true)
+                              .with_description("relocalize when pose leaves prior-map xyz bbox plus margin");
+    drift_bbox_margin_ = localization.get("drift_bbox_margin", 10.0).greater_than(0.0);
     imu_rate_output_ = localization.get("imu_rate_output", true)
                            .with_description("publish odometry/localization_pose at IMU rate in fixed-map localization");
 
@@ -1308,6 +1319,22 @@ void initialize() {
         pcl::VoxelGrid<PointType> filter;
         filter.setLeafSize(leaf,leaf,leaf); filter.setInputCloud(clean); filter.filter(*prior_map);
         if (prior_map->size() < 100) throw std::runtime_error("FixedMap: prior has fewer than 100 valid points");
+        // 体素滤波后的图就是配准用的地图，直接量它的 xyz 范围做漂移兜底。
+        prior_map_bbox_min_.setConstant(std::numeric_limits<double>::infinity());
+        prior_map_bbox_max_.setConstant(-std::numeric_limits<double>::infinity());
+        for (const auto &p : prior_map->points) {
+            prior_map_bbox_min_[0] = std::min(prior_map_bbox_min_[0], (double)p.x);
+            prior_map_bbox_min_[1] = std::min(prior_map_bbox_min_[1], (double)p.y);
+            prior_map_bbox_min_[2] = std::min(prior_map_bbox_min_[2], (double)p.z);
+            prior_map_bbox_max_[0] = std::max(prior_map_bbox_max_[0], (double)p.x);
+            prior_map_bbox_max_[1] = std::max(prior_map_bbox_max_[1], (double)p.y);
+            prior_map_bbox_max_[2] = std::max(prior_map_bbox_max_[2], (double)p.z);
+        }
+        prior_map_bbox_valid_ = true;
+        fins_node->logger->info("[FixedMap] prior bbox [{:.2f},{:.2f},{:.2f}] ~ [{:.2f},{:.2f},{:.2f}], drift margin {:.2f}m",
+                                prior_map_bbox_min_[0], prior_map_bbox_min_[1], prior_map_bbox_min_[2],
+                                prior_map_bbox_max_[0], prior_map_bbox_max_[1], prior_map_bbox_max_[2],
+                                drift_bbox_margin_);
     }
     fins::ParamLoader common("FastLIO.common");
 
@@ -1579,6 +1606,28 @@ void loop_once() {
                 } else {
                     bad_matches = 0;
                     tracking_status = ++good_matches >= good_frames_to_lock ? "LOCKED" : "TRACKING";
+                }
+            }
+            // 兜底漂移检测：配准指标没暴露问题，但位姿已被 IMU 积分带出先验地图范围。
+            // 用与 /localization_pose 相同的 base-in-map 位置，避免外参引入偏差。
+            if (drift_bbox_enabled_ && prior_map_bbox_valid_ && fixed_map_active) {
+                const M3D R = state_point.rot.toRotationMatrix();
+                const M3D R_L_I = state_point.offset_R_L_I.toRotationMatrix();
+                const V3D lever = R_L_I * (-base_R_lidar.transpose() * base_T_lidar) + state_point.offset_T_L_I;
+                Eigen::Isometry3d odom_base = Eigen::Isometry3d::Identity();
+                odom_base.linear() = base_R_lidar * R * R_L_I * base_R_lidar.transpose();
+                odom_base.translation() = base_R_lidar * (R * lever + state_point.pos) + base_T_lidar;
+                const V3D pos_map = (map_to_odom * odom_base).translation();
+                const V3D lo = prior_map_bbox_min_.array() - drift_bbox_margin_;
+                const V3D hi = prior_map_bbox_max_.array() + drift_bbox_margin_;
+                if ((pos_map.array() < lo.array()).any() || (pos_map.array() > hi.array()).any()) {
+                    fins_node->logger->warn("[FixedMap] Drift: pose ({:.2f},{:.2f},{:.2f}) outside prior bbox "
+                        "[{:.2f},{:.2f},{:.2f}]~[{:.2f},{:.2f},{:.2f}] +/-{:.2f}m; re-localizing",
+                        pos_map[0], pos_map[1], pos_map[2],
+                        prior_map_bbox_min_[0], prior_map_bbox_min_[1], prior_map_bbox_min_[2],
+                        prior_map_bbox_max_[0], prior_map_bbox_max_[1], prior_map_bbox_max_[2],
+                        drift_bbox_margin_);
+                    lose_tracking(Measures.acq_time);
                 }
             }
             t_update_end = omp_get_wtime();
