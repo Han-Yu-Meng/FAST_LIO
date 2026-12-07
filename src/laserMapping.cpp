@@ -1692,14 +1692,22 @@ void loop_once() {
         publish_frame_world(Measures.acq_time);
 
         double t_total = omp_get_wtime() - t0;
-        static int total_frame = 0;
-        static double total_time = 0;
-        total_frame++;
-        total_time += t_total;
-        if (total_frame % 10 == 0) {
-            fins_node->logger->info("FAST_LIO Statistics: [Points: {}] [Update: {:.3f}ms] [Incremental: {:.3f}ms] [Total: {:.3f}ms] [Avg Total: {:.3f}ms]", 
-                feats_down_size, (t_update_end - t_update_start) * 1000.0, (t_incre_end - t_incre_start) * 1000.0, t_total * 1000.0, (total_time / total_frame) * 1000.0);
+        // 诊断量：发布到 /fastlio/*（替代终端刷屏日志）
+        if (fins_node) {
+            if (fins_node->required("diag_effect_feat_num")) {
+                std_msgs::msg::Float64 m; m.data = static_cast<double>(effct_feat_num);
+                fins_node->send("diag_effect_feat_num", m, Measures.acq_time);
+            }
+            if (fins_node->required("diag_residual_mean")) {
+                std_msgs::msg::Float64 m; m.data = std::isfinite(res_mean_last) ? res_mean_last : 0.0;
+                fins_node->send("diag_residual_mean", m, Measures.acq_time);
+            }
+            if (fins_node->required("diag_frame_time_ms")) {
+                std_msgs::msg::Float64 m; m.data = t_total * 1000.0;
+                fins_node->send("diag_frame_time_ms", m, Measures.acq_time);
+            }
         }
+        // FAST_LIO Statistics 日志已关闭（改用 /fastlio/* 话题记录，避免终端刷屏）
     }
 }
 };

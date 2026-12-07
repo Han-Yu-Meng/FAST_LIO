@@ -49,6 +49,10 @@ public:
     register_output<nav_msgs::msg::Path>("path");
     register_output<nav_msgs::msg::Odometry>("odometry");
     register_output<geometry_msgs::msg::TransformStamped>("$T_{odom}^{base}$");
+    // 诊断量：定位漂移分析（有效点数/点到面残差/帧耗时）
+    register_output<std_msgs::msg::Float64>("diag_effect_feat_num");
+    register_output<std_msgs::msg::Float64>("diag_residual_mean");
+    register_output<std_msgs::msg::Float64>("diag_frame_time_ms");
   }
 
   void initialize() override {
