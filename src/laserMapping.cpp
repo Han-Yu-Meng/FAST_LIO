@@ -35,6 +35,7 @@
 #include <omp.h>
 #include <mutex>
 #include <algorithm>
+#include <vector>
 #include <math.h>
 #include <thread>
 #include <fstream>
@@ -211,7 +212,7 @@ Eigen::Vector3d prior_map_bbox_min_ = Eigen::Vector3d::Zero();
 Eigen::Vector3d prior_map_bbox_max_ = Eigen::Vector3d::Zero();
 bool prior_map_bbox_valid_ = false;
 bool drift_bbox_enabled_ = true;
-double drift_bbox_margin_ = 10.0;
+double drift_bbox_margin_ = 5.0;
 
 // ---- 定位置信度 [0,1]（std_msgs/Float64 /localization_confidence）----
 // 由本帧 scan-to-map 匹配的现成指标加权合成，复用上面的质量门限做归一化分母
@@ -1287,7 +1288,7 @@ void initialize() {
     max_alignment_age = localization.get("max_alignment_age", 10.0).greater_than(0.0);
     drift_bbox_enabled_ = localization.get("drift_bbox_enabled", true)
                               .with_description("relocalize when pose leaves prior-map xyz bbox plus margin");
-    drift_bbox_margin_ = localization.get("drift_bbox_margin", 10.0).greater_than(0.0);
+    drift_bbox_margin_ = localization.get("drift_bbox_margin", 5.0).greater_than(0.0);
     imu_rate_output_ = localization.get("imu_rate_output", true)
                            .with_description("publish odometry/localization_pose at IMU rate in fixed-map localization");
 
@@ -1319,19 +1320,32 @@ void initialize() {
         pcl::VoxelGrid<PointType> filter;
         filter.setLeafSize(leaf,leaf,leaf); filter.setInputCloud(clean); filter.filter(*prior_map);
         if (prior_map->size() < 100) throw std::runtime_error("FixedMap: prior has fewer than 100 valid points");
-        // 体素滤波后的图就是配准用的地图，直接量它的 xyz 范围做漂移兜底。
-        prior_map_bbox_min_.setConstant(std::numeric_limits<double>::infinity());
-        prior_map_bbox_max_.setConstant(-std::numeric_limits<double>::infinity());
-        for (const auto &p : prior_map->points) {
-            prior_map_bbox_min_[0] = std::min(prior_map_bbox_min_[0], (double)p.x);
-            prior_map_bbox_min_[1] = std::min(prior_map_bbox_min_[1], (double)p.y);
-            prior_map_bbox_min_[2] = std::min(prior_map_bbox_min_[2], (double)p.z);
-            prior_map_bbox_max_[0] = std::max(prior_map_bbox_max_[0], (double)p.x);
-            prior_map_bbox_max_[1] = std::max(prior_map_bbox_max_[1], (double)p.y);
-            prior_map_bbox_max_[2] = std::max(prior_map_bbox_max_[2], (double)p.z);
+        // 体素滤波后的图就是配准用的地图。但 raw min/max 会被极少数离群点
+        // （启动瞬态远点等）撑大几十米：实测一张主体仅 x[-13,29] 的地图，
+        // raw bbox 被少数点拉到 x[-39,29]，加 10m margin 后判定范围宽达 88m，
+        // 位姿早已掉出地图却仍判在界内，漂移检测迟迟不触发。
+        // 各轴独立取 0.5%~99.5% 百分位作为范围，抗离群点。
+        auto axis_bounds = [](const PointCloudXYZI::Ptr &cloud, int axis) {
+            std::vector<double> v;
+            v.reserve(cloud->size());
+            for (const auto &p : cloud->points) {
+                const double x = axis == 0 ? (double)p.x : axis == 1 ? (double)p.y : (double)p.z;
+                if (std::isfinite(x)) v.push_back(x);
+            }
+            if (v.empty()) return std::make_pair(0.0, 0.0);
+            std::sort(v.begin(), v.end());
+            const size_t last = v.size() - 1;
+            const size_t lo = std::min(last, static_cast<size_t>(v.size() * 0.005));
+            const size_t hi = std::min(last, static_cast<size_t>(v.size() * 0.995));
+            return std::make_pair(v[lo], v[hi]);
+        };
+        for (int a = 0; a < 3; ++a) {
+            const auto b = axis_bounds(prior_map, a);
+            prior_map_bbox_min_[a] = b.first;
+            prior_map_bbox_max_[a] = b.second;
         }
         prior_map_bbox_valid_ = true;
-        fins_node->logger->info("[FixedMap] prior bbox [{:.2f},{:.2f},{:.2f}] ~ [{:.2f},{:.2f},{:.2f}], drift margin {:.2f}m",
+        fins_node->logger->info("[FixedMap] prior bbox (0.5~99.5 pct) [{:.2f},{:.2f},{:.2f}] ~ [{:.2f},{:.2f},{:.2f}], drift margin {:.2f}m",
                                 prior_map_bbox_min_[0], prior_map_bbox_min_[1], prior_map_bbox_min_[2],
                                 prior_map_bbox_max_[0], prior_map_bbox_max_[1], prior_map_bbox_max_[2],
                                 drift_bbox_margin_);
