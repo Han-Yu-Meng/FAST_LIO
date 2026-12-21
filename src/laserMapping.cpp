@@ -468,6 +468,9 @@ void process_and_publish_imu_odometry(
             loc_msg = compose_localization_pose(
                 imu_state, kf_copy.get_P(), snapshot_map_to_odom,
                 imu_rate_snapshot.base_R_lidar, imu_rate_snapshot.base_T_lidar, t);
+        } else if (imu_rate_snapshot.fixed_map_enabled) {
+            // 定位模式下 /Odometry 也要输出 map 系位姿，同样需要在锁内取常量 map->odom 快照。
+            snapshot_map_to_odom = imu_rate_snapshot.map_to_odom;
         }
     }
 
@@ -505,18 +508,41 @@ void process_and_publish_imu_odometry(
     apply_planar_constraint(R_odom_base, t_odom_base);
     Eigen::Quaterniond q_base(R_odom_base);
 
+    // 定位模式（fixed_map_active）下 /Odometry 输出 map 系全局位姿，建图模式保持 odom 系。
+    // $T_{odom}^{base}$ TF 必须继续用 odom 系位姿（BBS 依赖它按扫描时间戳配对），
+    // 见 publish_imu_odometry：它不从消息 pose 推导 TF，而是用下面这份 odom 位姿。
+    const bool pub_odom_in_map = fixed_map_active;
     nav_msgs::msg::Odometry imu_odometry;
     imu_odometry.header.stamp = fins::to_ros_msg_time(t);
-    imu_odometry.header.frame_id = initial_frame;
+    imu_odometry.header.frame_id = pub_odom_in_map ? "map" : initial_frame;
     imu_odometry.child_frame_id = base_link_frame;
 
-    imu_odometry.pose.pose.position.x = t_odom_base(0);
-    imu_odometry.pose.pose.position.y = t_odom_base(1);
-    imu_odometry.pose.pose.position.z = t_odom_base(2);
-    imu_odometry.pose.pose.orientation.x = q_base.x();
-    imu_odometry.pose.pose.orientation.y = q_base.y();
-    imu_odometry.pose.pose.orientation.z = q_base.z();
-    imu_odometry.pose.pose.orientation.w = q_base.w();
+    // 供 TF 使用的 odom 系位姿（无论消息是否切到 map 系都保留）
+    geometry_msgs::msg::Pose odom_base_pose;
+    odom_base_pose.position.x = t_odom_base(0);
+    odom_base_pose.position.y = t_odom_base(1);
+    odom_base_pose.position.z = t_odom_base(2);
+    odom_base_pose.orientation.x = q_base.x();
+    odom_base_pose.orientation.y = q_base.y();
+    odom_base_pose.orientation.z = q_base.z();
+    odom_base_pose.orientation.w = q_base.w();
+
+    if (pub_odom_in_map) {
+        Eigen::Isometry3d odom_base = Eigen::Isometry3d::Identity();
+        odom_base.linear() = R_odom_base;
+        odom_base.translation() = t_odom_base;
+        const Eigen::Isometry3d map_base = snapshot_map_to_odom * odom_base;
+        imu_odometry.pose.pose.position.x = map_base.translation().x();
+        imu_odometry.pose.pose.position.y = map_base.translation().y();
+        imu_odometry.pose.pose.position.z = map_base.translation().z();
+        const Eigen::Quaterniond q_map(map_base.linear());
+        imu_odometry.pose.pose.orientation.x = q_map.x();
+        imu_odometry.pose.pose.orientation.y = q_map.y();
+        imu_odometry.pose.pose.orientation.z = q_map.z();
+        imu_odometry.pose.pose.orientation.w = q_map.w();
+    } else {
+        imu_odometry.pose.pose = odom_base_pose;
+    }
 
     // 计算线速度
     vect3 vel_imu_in_IMU = imu_state.rot.conjugate() * imu_state.vel; // vel_imu
@@ -583,8 +609,8 @@ void process_and_publish_imu_odometry(
         }
     }
 
-    // 发布里程计（IMU 频率）：/Odometry 位姿与速度始终原样；仅 TF 在平滑成功时替换位姿。
-    publish_imu_odometry(imu_odometry, t, tf_smoothed ? &smooth_tf_pose : nullptr);
+    // 发布里程计（IMU 频率）：定位模式下 pose 已在 map 系；TF 始终用 odom 系位姿。
+    publish_imu_odometry(imu_odometry, t, tf_smoothed ? &smooth_tf_pose : nullptr, &odom_base_pose);
     // 发布 map 系全局定位位姿（IMU 频率，仅 fixed_map 且 LOCKED 时）
     if (pub_localization_pose) fins_node->send("localization_pose", loc_msg, t);
 }
@@ -854,32 +880,39 @@ void set_posestamp(T & out)
     }
 }
 
-// tf_pose 非空时，odom->base_link TF 使用它（CT-SGAL 平滑后的 odom 系位姿）；
-// /Odometry 消息本身始终发送原始的 odom 参数，不受影响。
+// /Odometry 消息在定位模式下已是 map 系；但 $T_{odom}^{base}$ TF 必须继续用 odom 系位姿，
+// 故这里显式接收 odom 系位姿，不从消息 pose 推导（否则 TF 会变成 map->base_link，
+// 与 map->odom 形成环、破坏 BBS 按扫描时间戳的配对）。
+// tf_pose 非空时（CT-SGAL 平滑结果）优先用它，odom_base_pose 为原始 odom 系位姿。
 void publish_imu_odometry(const nav_msgs::msg::Odometry &odom, fins::AcqTime t,
-                          const geometry_msgs::msg::Pose *tf_pose = nullptr)
+                          const geometry_msgs::msg::Pose *tf_pose = nullptr,
+                          const geometry_msgs::msg::Pose *odom_base_pose = nullptr)
 {
     if (fins_node->required("odometry")) {
         fins_node->send("odometry", odom, t);
     }
 
     if (fins_node->required("$T_{odom}^{base}$")) {
-        const geometry_msgs::msg::Pose &p = tf_pose ? *tf_pose : odom.pose.pose;
+        const geometry_msgs::msg::Pose *p = tf_pose ? tf_pose
+                                                   : (odom_base_pose ? odom_base_pose : &odom.pose.pose);
         geometry_msgs::msg::TransformStamped tf;
         tf.header.stamp = odom.header.stamp;
-        tf.header.frame_id = odom.header.frame_id;
+        tf.header.frame_id = initial_frame;   // 固定 odom，消息改 map 系不影响 TF 树
         tf.child_frame_id = odom.child_frame_id;
-        tf.transform.translation.x = p.position.x;
-        tf.transform.translation.y = p.position.y;
-        tf.transform.translation.z = p.position.z;
-        tf.transform.rotation = p.orientation;
+        tf.transform.translation.x = p->position.x;
+        tf.transform.translation.y = p->position.y;
+        tf.transform.translation.z = p->position.z;
+        tf.transform.rotation = p->orientation;
         fins_node->send("$T_{odom}^{base}$", tf, t);
     }
 }
 
 void publish_lidar_odometry(const fins::AcqTime &acq_time) {
     if (fins_node->required("odometry") || fins_node->required("$T_{odom}^{base}$")) {
-        odomAftMapped.header.frame_id = initial_frame;
+        // 定位模式（fixed_map_active）下 /Odometry 输出 map 系全局位姿，建图模式保持 odom 系。
+        // $T_{odom}^{base}$ TF 始终用 odom 系位姿，见下方 TF 发布（不从消息 pose 推导）。
+        const bool pub_odom_in_map = fixed_map_active;
+        odomAftMapped.header.frame_id = pub_odom_in_map ? "map" : initial_frame;
         odomAftMapped.child_frame_id = base_link_frame;
         odomAftMapped.header.stamp = fins::to_ros_msg_time(acq_time);
 
@@ -890,13 +923,28 @@ void publish_lidar_odometry(const fins::AcqTime &acq_time) {
         apply_planar_constraint(R_odom_base, t_odom_base);
         Eigen::Quaterniond q_base(R_odom_base);
 
-        odomAftMapped.pose.pose.position.x = t_odom_base(0);
-        odomAftMapped.pose.pose.position.y = t_odom_base(1);
-        odomAftMapped.pose.pose.position.z = t_odom_base(2);
-        odomAftMapped.pose.pose.orientation.x = q_base.x();
-        odomAftMapped.pose.pose.orientation.y = q_base.y();
-        odomAftMapped.pose.pose.orientation.z = q_base.z();
-        odomAftMapped.pose.pose.orientation.w = q_base.w();
+        if (pub_odom_in_map) {
+            Eigen::Isometry3d odom_base = Eigen::Isometry3d::Identity();
+            odom_base.linear() = R_odom_base;
+            odom_base.translation() = t_odom_base;
+            const Eigen::Isometry3d map_base = map_to_odom * odom_base;
+            odomAftMapped.pose.pose.position.x = map_base.translation().x();
+            odomAftMapped.pose.pose.position.y = map_base.translation().y();
+            odomAftMapped.pose.pose.position.z = map_base.translation().z();
+            const Eigen::Quaterniond q_map(map_base.linear());
+            odomAftMapped.pose.pose.orientation.x = q_map.x();
+            odomAftMapped.pose.pose.orientation.y = q_map.y();
+            odomAftMapped.pose.pose.orientation.z = q_map.z();
+            odomAftMapped.pose.pose.orientation.w = q_map.w();
+        } else {
+            odomAftMapped.pose.pose.position.x = t_odom_base(0);
+            odomAftMapped.pose.pose.position.y = t_odom_base(1);
+            odomAftMapped.pose.pose.position.z = t_odom_base(2);
+            odomAftMapped.pose.pose.orientation.x = q_base.x();
+            odomAftMapped.pose.pose.orientation.y = q_base.y();
+            odomAftMapped.pose.pose.orientation.z = q_base.z();
+            odomAftMapped.pose.pose.orientation.w = q_base.w();
+        }
 
         // 计算线速度
         // state_point.vel 是 IMU 原点在世界系下的速度，先转到 IMU 体系
@@ -941,12 +989,17 @@ void publish_lidar_odometry(const fins::AcqTime &acq_time) {
 
         if (fins_node->required("$T_{odom}^{base}$")) {
             geometry_msgs::msg::TransformStamped tf;
-            tf.header = odomAftMapped.header;
+            tf.header.stamp = odomAftMapped.header.stamp;
+            tf.header.frame_id = initial_frame;   // 固定 odom，不随消息切到 map
             tf.child_frame_id = odomAftMapped.child_frame_id;
-            tf.transform.translation.x = odomAftMapped.pose.pose.position.x;
-            tf.transform.translation.y = odomAftMapped.pose.pose.position.y;
-            tf.transform.translation.z = odomAftMapped.pose.pose.position.z;
-            tf.transform.rotation = odomAftMapped.pose.pose.orientation;
+            // 始终用 odom 系位姿：BBS 依赖此 TF 与 /cloud_registered 按扫描时间戳配对
+            tf.transform.translation.x = t_odom_base(0);
+            tf.transform.translation.y = t_odom_base(1);
+            tf.transform.translation.z = t_odom_base(2);
+            tf.transform.rotation.x = q_base.x();
+            tf.transform.rotation.y = q_base.y();
+            tf.transform.rotation.z = q_base.z();
+            tf.transform.rotation.w = q_base.w();
             fins_node->send("$T_{odom}^{base}$", tf, acq_time);
         }
     }
